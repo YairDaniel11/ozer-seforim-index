@@ -43,7 +43,7 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "name=$NAME" >> $GITHUB_OUTPUT
           echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo "out=idx-$TAG" >> $GITHUB_OUTPUT
+          echo "out=idx-$TAG-z" >> $GITHUB_OUTPUT
           echo "מקור: $SRC $TAG / $NAME ($((SIZE/1048576)) MB דחוס)"
 
       - name: כבר נבנה?
@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           pip install --quiet zstandard
-          python3 -I "$GITHUB_WORKSPACE/build_index.py" seforim.db -o out --split-top \
+          python3 -I "$GITHUB_WORKSPACE/build_index.py" seforim.db -o out --split-top --split-base --zstd \
             --url-base "https://github.com/${{ github.repository }}/releases/download/${{ steps.src.outputs.out }}/"
           ls -l out
 
@@ -113,9 +113,12 @@ jobs:
           import json
           j = json.load(open("out/index.json", encoding="utf-8"))
           print("אינדקס חיפוש למאגר אוצריא (Otzaria/SeforimLibrary ${{ steps.src.outputs.tag }}).\n")
-          print("| קובץ | קטגוריה | שורות | גודל |\n|---|---|---|---|")
+          print("| קובץ | קטגוריה | שורות | הורדה | בטלפון |\n|---|---|---|---|---|")
           for f in j["files"]:
-              print("| %s | %s | %s | %.1f MB |" % (f["name"], f["title"], f.get("lines", ""), f["size"] / 1048576))
+              print("| %s | %s | %s | %.1f MB | %.1f MB |" % (f["url"].rsplit("/", 1)[-1], f["title"], f.get("lines", ""),
+                                                             f["size"] / 1048576, f.get("db_size", f["size"]) / 1048576))
+          print("\nסה\"כ להורדה: %.2f GB, בטלפון: %.2f GB" % (sum(f["size"] for f in j["files"]) / 1073741824,
+                                                       sum(f.get("db_size", f["size"]) for f in j["files"]) / 1073741824))
           PY
           cat notes.md >> $GITHUB_STEP_SUMMARY
           if [ "${{ steps.done.outputs.exists }}" = "1" ]; then

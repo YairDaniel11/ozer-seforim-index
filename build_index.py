@@ -122,6 +122,13 @@ class Source:
     def books(self):
         return list(self.db.execute("SELECT id, categoryId, title FROM book ORDER BY id"))
 
+    def base_books(self):
+        """ספרי יסוד (book.isBaseBook), או None אם אין עמודה כזאת."""
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(book)")]
+        if "isBaseBook" not in cols:
+            return None
+        return {r[0] for r in self.db.execute("SELECT id FROM book WHERE isBaseBook")}
+
     def lines(self, book_ids):
         q = ("SELECT l.id, lc.content FROM line l LEFT JOIN line_content lc ON lc.id = l.id WHERE l.bookId = ? ORDER BY l.lineIndex"
              if self.split else "SELECT id, content FROM line WHERE bookId = ? ORDER BY lineIndex")
@@ -203,6 +210,11 @@ def main():
     ap.add_argument("--category", help="רק הקטגוריה הזאת (שם, כמו שמופיע באוצריא)")
     ap.add_argument("--max-size", type=int, default=1900 * 1024 * 1024,
                     help="עם --split-top: קובץ גדול מזה מפוצל לתתי-קטגוריות (בייטים)")
+    ap.add_argument("--split-base", action="store_true",
+                    help="קובץ נפרד לספרי היסוד (book.isBaseBook) ולשאר הספרים בכל קטגוריה")
+    ap.add_argument("--gzip", action="store_true", help="לדחוס כל קובץ ל-.db.gz להורדה (האפליקציה פותחת בזמן ההורדה)")
+    ap.add_argument("--zstd", action="store_true",
+                    help="לדחוס כל קובץ ל-.db.zst (רמה 19, קטן מ-gzip בכ-10%%; האפליקציה פותחת בזמן ההורדה)")
     ap.add_argument("--url-base", default="", help="קידומת לכתובות ב-index.json")
     a = ap.parse_args()
 
@@ -211,6 +223,22 @@ def main():
     max_id = src.max_line_id()
     cats = src.categories()
     books = src.books()
+    base = src.base_books() if a.split_base else None
+    if a.split_base:
+        if not base:
+            print("אין סימון ספרי יסוד במאגר (isBaseBook) - בלי הפרדה.")
+            base = None
+        else:
+            print("ספרי יסוד: %d מתוך %d" % (len(base), len(books)))
+
+    def only(ids, kind):
+        if kind == "base":
+            return [b for b in ids if b in base]
+        if kind == "more":
+            return [b for b in ids if b not in base]
+        return ids
+
+    KIND_NAME = {"base": ("-b", " - ספרי יסוד"), "more": ("", " - מפרשים ושאר הספרים"), None: ("", "")}
 
     # ספרים לפי קטגוריה ישירה, וילדים של כל קטגוריה
     direct, children = {}, {}
@@ -240,18 +268,22 @@ def main():
         ids = [c for c, (_, t) in cats.items() if norm(t) == want]
         if not ids:
             sys.exit("לא מצאתי קטגוריה בשם " + a.category)
-        work.append(("seforim-index-%s.db" % ("c" + slug(ids[0])), a.category, subtree(ids[0]), ids[0]))
+        work.append(("seforim-index-%s.db" % ("c" + slug(ids[0])), a.category, subtree(ids[0]), ids[0], None))
     elif a.split_top:
         tops = sorted({top_of(cats, cid) for _, cid, _ in books}, key=lambda x: (x is None, x or 0))
         for top in tops:
             ids = subtree(top) if top in cats else direct.get(top, [])
-            work.append(("seforim-index-%s.db" % slug(top), ctitle(top), ids, top if top in cats else None))
+            kinds = ("base", "more") if base else (None,)
+            for k in kinds:
+                suf, tsuf = KIND_NAME[k]
+                work.append(("seforim-index-%s%s.db" % (slug(top), suf), ctitle(top) + tsuf, only(ids, k),
+                             top if top in cats else None, k))
     else:
-        work.append(("seforim-index.db", "כל הספרים", [b for b, _, _ in books], None))
+        work.append(("seforim-index.db", "כל הספרים", [b for b, _, _ in books], None, None))
 
     files = []
     while work:
-        name, title, ids, cid = work.pop(0)
+        name, title, ids, cid, kind = work.pop(0)
         if not ids:
             continue
         path = os.path.join(a.out, name)
@@ -263,17 +295,42 @@ def main():
             # גדול מדי לקובץ אחד בשחרור: מפצלים לתתי-קטגוריות
             print("  גדול מ-%.1f GB, מפצל לתתי-קטגוריות" % (a.max_size / 1073741824.0), flush=True)
             os.remove(path)
+            suf, tsuf = KIND_NAME[kind]
             if direct.get(cid):
-                work.insert(0, ("seforim-index-%s-0.db" % slug(cid), title, direct[cid], None))
+                work.insert(0, ("seforim-index-%s-0%s.db" % (slug(cid), suf), title, only(direct[cid], kind), None, kind))
             for ch in sorted(children[cid]):
-                work.insert(0, ("seforim-index-%s.db" % slug(ch), title + " - " + ctitle(ch), subtree(ch), ch))
+                work.insert(0, ("seforim-index-%s%s.db" % (slug(ch), suf), ctitle(cid) + " - " + ctitle(ch) + tsuf,
+                                only(subtree(ch), kind), ch, kind))
             continue
         if size >= 2 * 1024 ** 3:
             print("  אזהרה: הקובץ גדול מ-2GB ולא יעלה לשחרור ב-GitHub.")
-        files.append({"name": name, "title": title, "size": size, "max_line_id": max_id, "lines": n,
-                      "url": a.url_base + name if a.url_base else name})
+        entry = {"name": name, "title": title, "size": size, "db_size": size, "max_line_id": max_id, "lines": n,
+                 "books": len(ids), "base": kind == "base"}
+        fname = name
+        if a.zstd:
+            import zstandard
+            fname = name + ".zst"
+            params = zstandard.ZstdCompressionParameters.from_level(19, threads=-1)  # חלון 8MB: מתאים לטלפון ישן
+            with open(path, "rb") as fi, open(os.path.join(a.out, fname), "wb") as fo:
+                zstandard.ZstdCompressor(compression_params=params).copy_stream(fi, fo, size=size)
+            os.remove(path)
+            entry["size"] = os.path.getsize(os.path.join(a.out, fname))
+            entry["zst"] = True
+            print("  דחוס: %.1f MB" % (entry["size"] / 1048576.0), flush=True)
+        elif a.gzip:
+            import gzip, shutil
+            fname = name + ".gz"
+            with open(path, "rb") as fi, gzip.open(os.path.join(a.out, fname), "wb", compresslevel=6) as fo:
+                shutil.copyfileobj(fi, fo, 1 << 20)
+            os.remove(path)
+            entry["size"] = os.path.getsize(os.path.join(a.out, fname))
+            entry["gz"] = True
+            print("  דחוס: %.1f MB" % (entry["size"] / 1048576.0), flush=True)
+        entry["url"] = a.url_base + fname if a.url_base else fname
+        files.append(entry)
 
     with open(os.path.join(a.out, "index.json"), "w", encoding="utf-8") as f:
+        files.sort(key=lambda f: (not f.get("base"), f["name"]))
         json.dump({"format": 1, "built": time.strftime("%Y-%m-%d"), "files": files}, f, ensure_ascii=False, indent=1)
     print("נכתב index.json עם %d קבצים." % len(files))
 
