@@ -129,6 +129,10 @@ jobs:
           if [ "${{ steps.done.outputs.exists }}" = "1" ]; then
             gh release upload "$T" out/* --clobber
             gh release edit "$T" --notes-file notes.md --latest
+            # קבצים שנשארו מבנייה קודמת ואינם בבנייה הזאת
+            gh release view "$T" --json assets -q '.assets[].name' | while read -r a; do
+              [ -e "out/$a" ] || gh release delete-asset "$T" "$a" -y
+            done
           else
             gh release create "$T" out/* --title "אינדקס - ${{ steps.src.outputs.tag }}" --notes-file notes.md --latest
           fi
