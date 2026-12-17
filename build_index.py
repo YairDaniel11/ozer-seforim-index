@@ -24,6 +24,8 @@ import argparse, json, os, re, sqlite3, sys, time
 
 _BR = re.compile(r'(?i)<br\s*/?>')
 _TAG = re.compile(r'<[^>]*>')
+# תגיות עיצוב בתוך מילה (<big>בְּ</big>רֵאשִׁית) נמחקות בלי רווח (כמו SeforimRef.INLINE)
+_INLINE = re.compile(r'(?i)</?(?:b|i|u|big|small|span|font|em|strong)(?:\s[^>]*)?>')
 _WS = re.compile(r'\s+')
 _QUOTES = set('"\'\u05F3\u05F4\u2019\u201D\u201C')
 
@@ -32,6 +34,7 @@ def clean(s):
     if s is None:
         return ""
     s = _BR.sub(" ", s)
+    s = _INLINE.sub("", s)
     s = _TAG.sub(" ", s)
     # אותו סדר החלפות כמו ב-Java (לא html.unescape - כדי להישאר זהים)
     s = (s.replace("&nbsp;", " ").replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">")
@@ -205,63 +208,182 @@ def build(src, book_ids, out_path, max_id, title):
     return n
 
 
-# ---------- חבילת ספרים: טקסט + אינדקס בקובץ אחד ----------
+# ---------- חבילת ספרים (פורמט 2): טקסט + אינדקס משלנו בקובץ אחד ----------
+#
+# קובץ SQLite פשוט (נפתח גם באנדרואיד 4.4). כל שורה בחבילה מקבלת מספר רץ (ord): הספרים לפי id,
+# ובכל ספר ord = book.first + lineIndex. הטקסט נשמר בבלוקים של BLOCK שורות רצופות, דחוסים ב-zstd
+# עם מילון שאומן על החבילה. האינדקס: לכל מילה מנורמלת רשימת ה-ord של השורות שבהן היא מופיעה
+# (בלי מיקומים בשורה; ביטוי מדויק נבדק מול הטקסט). המילה נמצאת לפי גיבוב FNV-1a 64 (h), עם
+# בדיקה ליניארית h+1... בהתנגשות. רשימה ארוכה מחולקת לחלקים: המילה, ואחריה "\x01" ומספר החלק.
+#
+#   meta(key, value)           kind=pack2, format=2, block, max_line_id, title, lines, books, built
+#   dict(id, data)             מילון zstd של הבלוקים (id=1)
+#   book(id, title, first, n)  n = מספר השורות (lineIndex מקסימלי + 1)
+#   acronym(bookId, term)      ראשי תיבות של ספרים
+#   toc(bookId, ord, parent, level, line, text)   ord/parent = המיקום ברשימת הכותרות של הספר
+#   block(k, data)             k = ord / block; השורות מופרדות ב-\0
+#   word(h, t, data)           data[0]: 0 = varint גולמי, 1 = zstd. בחלק 0 המספר הראשון = מספר החלקים.
+#                              אחר כך הפרשים בין ord עוקבים (הראשון: ord + 1).
 
-# טבלאות שנכנסות לחבילה, ואיך בוחרים שורות. כל השאר (link וכו') לא נכנס.
-PACK_TABLES = [
-    ("category", None),
-    ("zstd_dict", None),
-    ("book", "id IN (SELECT id FROM ids)"),
-    ("book_acronym", "bookId IN (SELECT id FROM ids)"),
-    ("line", "bookId IN (SELECT id FROM ids)"),
-    ("line_content", "id IN (SELECT id FROM main.line)"),
-    ("tocEntry", "bookId IN (SELECT id FROM ids)"),
-    ("tocText", "id IN (SELECT textId FROM main.tocEntry)"),
-]
-PACK_INDEXES = [("line", "bookId, lineIndex"), ("tocEntry", "bookId"), ("book_acronym", "bookId")]
+BLOCK = 64
+CHUNK = 200000          # מספרי שורות בחלק אחד של רשימה (נשאר הרבה מתחת ל-2MB של CursorWindow)
 
 
-def _cols(db, schema, table):
-    return [(r[1], (r[2] or "").upper(), r[5]) for r in db.execute("PRAGMA %s.table_info(%s)" % (schema, table))]
+def fnv(t):
+    h = 0xcbf29ce484222325
+    for c in t.encode("utf-8"):
+        h = ((h ^ c) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h & 0x7FFFFFFFFFFFFFFF
 
 
-def add_content(src_path, pack_path, book_ids):
-    """מוסיף לקובץ האינדקס את הטקסט של הספרים (אותה סכמה כמו seforim.db, רק השורות שלהם)."""
-    db = sqlite3.connect("file:%s" % os.path.abspath(pack_path), uri=True)
-    db.execute("ATTACH DATABASE ? AS s", ("file:%s?mode=ro" % os.path.abspath(src_path),))
+def _varint(n, out):
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+
+
+def build_pack(src, book_ids, out_path, max_id, title):
+    import array, zstandard
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    tmp = out_path + ".part"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    db = sqlite3.connect(tmp)
     db.execute("PRAGMA journal_mode=DELETE")
-    db.execute("CREATE TEMP TABLE ids(id INTEGER PRIMARY KEY)")
-    db.executemany("INSERT INTO ids VALUES(?)", [(b,) for b in book_ids])
-    have = {r[0] for r in db.execute("SELECT name FROM s.sqlite_master WHERE type='table'")}
-    for table, where in PACK_TABLES:
-        if table not in have:
-            continue
-        cols = _cols(db, "s", table)
-        pk = [c for c in cols if c[2]]
-        defs = []
-        for name, typ, ispk in cols:
-            d = '"%s" %s' % (name, typ if re.match(r"^[A-Z ]*$", typ) else "")
-            if ispk and len(pk) == 1:
-                d += " PRIMARY KEY"
-            defs.append(d.strip())
-        if len(pk) > 1:
-            defs.append("PRIMARY KEY(%s)" % ", ".join('"%s"' % c[0] for c in sorted(pk, key=lambda c: c[2])))
-        # טבלה פשוטה (בלי STRICT/WITHOUT ROWID): נפתחת גם ב-SQLite של אנדרואיד 4.4
-        db.execute('CREATE TABLE "%s"(%s)' % (table, ", ".join(defs)))
-        names = ", ".join('"%s"' % c[0] for c in cols)
-        db.execute('INSERT INTO main."%s"(%s) SELECT %s FROM s."%s"%s' % (table, names, names, table,
-                                                                           (" WHERE " + where) if where else ""))
-        db.commit()
-    for table, cols in PACK_INDEXES:
-        if table in have:
-            want = [c.strip() for c in cols.split(",")]
-            if all(c in [x[0] for x in _cols(db, "main", table)] for c in want):
-                db.execute('CREATE INDEX "idx_%s_pack" ON "%s"(%s)' % (table, table, cols))
-    db.execute("INSERT OR REPLACE INTO meta VALUES('kind', 'pack')")
+    db.execute("PRAGMA page_size=4096")
+    db.executescript("""
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE dict(id INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE book(id INTEGER PRIMARY KEY, title TEXT, first INTEGER, n INTEGER);
+        CREATE TABLE acronym(bookId INTEGER, term TEXT);
+        CREATE TABLE toc(bookId INTEGER, ord INTEGER, parent INTEGER, level INTEGER, line INTEGER, text TEXT);
+        CREATE TABLE block(k INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE word(h INTEGER PRIMARY KEY, t TEXT, data BLOB);
+    """)
+    book_ids = sorted(book_ids)
+    titles = dict(src.db.execute("SELECT id, title FROM book"))
+    q = ("SELECT l.lineIndex, lc.content FROM line l LEFT JOIN line_content lc ON lc.id = l.id WHERE l.bookId = ? ORDER BY l.lineIndex"
+         if src.split else "SELECT lineIndex, content FROM line WHERE bookId = ? ORDER BY lineIndex")
+
+    # מילון לבלוקים: דוגמאות מכל הספרים
+    t0 = time.time()
+    samples, total = [], 0
+    for bid in book_ids:
+        total += src.db.execute("SELECT count(*) FROM line WHERE bookId = ?", (bid,)).fetchone()[0]
+    step = max(1, total // 30000)
+    i = 0
+    for bid in book_ids:
+        for _, c in src.db.execute(q, (bid,)):
+            if i % step == 0:
+                t = src.text(c).encode("utf-8")
+                if t:
+                    samples.append(t[:4096])
+            i += 1
+    try:
+        zd = zstandard.train_dictionary(112 * 1024, samples, threads=-1)
+    except Exception:
+        zd = zstandard.train_dictionary(16 * 1024, samples * 4)
+    db.execute("INSERT INTO dict VALUES(1, ?)", (zd.as_bytes(),))
+    cz = zstandard.ZstdCompressor(level=19, dict_data=zd, write_content_size=True)
+    print("  מילון: %.0f שניות" % (time.time() - t0), flush=True)
+
+    post = {}
+    pend, pend_k = [], 0
+    first = 0
+    n_lines = 0
+
+    def flush_block():
+        db.execute("INSERT INTO block VALUES(?, ?)", (pend_k, cz.compress("\0".join(pend).encode("utf-8"))))
+
+    for bid in book_ids:
+        n = 0
+        for li, c in src.db.execute(q, (bid,)):
+            if li < n:  # כפול - מדלגים
+                continue
+            while n < li:  # חור ב-lineIndex: שורה ריקה
+                o = first + n
+                if o // BLOCK != pend_k and pend:
+                    flush_block(); pend = []
+                pend_k = o // BLOCK
+                pend.append("")
+                n += 1
+            text = src.text(c).replace("\0", " ")
+            o = first + li
+            if o // BLOCK != pend_k and pend:
+                flush_block(); pend = []
+            pend_k = o // BLOCK
+            pend.append(text)
+            n = li + 1
+            n_lines += 1
+            for w in set(norm(text).split()):
+                a = post.get(w)
+                if a is None:
+                    post[w] = a = array.array("I")
+                a.append(o)
+            if n_lines % 200000 == 0:
+                print("  %s: %d שורות (%.0f שניות)" % (title, n_lines, time.time() - t0), flush=True)
+        db.execute("INSERT INTO book VALUES(?, ?, ?, ?)", (bid, titles.get(bid, ""), first, n))
+        first += n
+    if pend:
+        flush_block()
+
+    # ראשי תיבות וכותרות
+    have = {r[0] for r in src.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "book_acronym" in have:
+        for bid in book_ids:
+            db.executemany("INSERT INTO acronym VALUES(?, ?)",
+                           list(src.db.execute("SELECT bookId, term FROM book_acronym WHERE bookId = ?", (bid,))))
+    if "tocEntry" in have and "tocText" in have:
+        for bid in book_ids:
+            rows = list(src.db.execute(
+                "SELECT t.id, t.parentId, t.level, x.text, l.lineIndex FROM tocEntry t JOIN tocText x ON x.id = t.textId"
+                " JOIN line l ON l.id = t.lineId WHERE t.bookId = ? ORDER BY l.lineIndex, t.level", (bid,)))
+            pos = {r[0]: i for i, r in enumerate(rows)}
+            db.executemany("INSERT INTO toc VALUES(?, ?, ?, ?, ?, ?)",
+                           [(bid, i, pos.get(r[1], -1), r[2], r[4], r[3]) for i, r in enumerate(rows)])
+    db.execute("CREATE INDEX toc_book ON toc(bookId, ord)")
+    db.execute("CREATE INDEX acronym_book ON acronym(bookId)")
+
+    # האינדקס
+    plain = zstandard.ZstdCompressor(level=19, write_content_size=True)
+    used = set()
+
+    def put(key, ords, head):
+        buf = bytearray()
+        if head is not None:
+            _varint(head, buf)
+        prev = -1
+        for o in ords:
+            _varint(o - prev, buf)
+            prev = o
+        data = bytes(buf)
+        if len(data) > 48:
+            z = plain.compress(data)
+            data = (b"\x01" + z) if len(z) < len(data) else (b"\x00" + data)
+        else:
+            data = b"\x00" + data
+        h = fnv(key)
+        while h in used:
+            h = (h + 1) & 0x7FFFFFFFFFFFFFFF
+        used.add(h)
+        db.execute("INSERT INTO word VALUES(?, ?, ?)", (h, key, data))
+
+    for w in sorted(post):
+        a = post[w]
+        parts = (len(a) + CHUNK - 1) // CHUNK
+        for p in range(parts):
+            put(w if p == 0 else w + "\x01" + str(p), a[p * CHUNK:(p + 1) * CHUNK], parts if p == 0 else None)
+    meta = {"kind": "pack2", "format": "2", "block": str(BLOCK), "max_line_id": str(max_id), "title": title,
+            "built": time.strftime("%Y-%m-%d"), "lines": str(n_lines), "books": str(len(book_ids)), "words": str(len(post))}
+    db.executemany("INSERT INTO meta VALUES(?, ?)", list(meta.items()))
     db.commit()
-    db.execute("DETACH DATABASE s")
     db.execute("VACUUM")
     db.close()
+    os.rename(tmp, out_path)
+    print("  חבילה: %d שורות, %d מילים (%.0f שניות)" % (n_lines, len(post), time.time() - t0), flush=True)
+    return n_lines
 
 
 def compress(a, path, fname_db, entry):
@@ -386,13 +508,10 @@ def main():
         splittable = cid is not None and children.get(cid) and a.split_top
         ppath = None
         if a.packs and not (size > a.max_size and splittable):
-            import shutil
             pname = name.replace("seforim-index", "seforim-pack", 1)
             ppath = os.path.join(a.out, pname)
-            shutil.copyfile(path, ppath + ".part")
             t0 = time.time()
-            add_content(a.db, ppath + ".part", ids)
-            os.rename(ppath + ".part", ppath)
+            build_pack(src, ids, ppath, max_id, title)
             psize = os.path.getsize(ppath)
             print("  חבילה %s: %.1f MB (%.0f שניות)" % (pname, psize / 1048576.0, time.time() - t0), flush=True)
         if splittable and (size > a.max_size or (ppath and psize > a.max_size)):
@@ -413,7 +532,7 @@ def main():
         entry = {"type": "index", "name": name, "title": title, "size": size, "db_size": size, "max_line_id": max_id,
                  "lines": n, "books": len(ids), "base": kind == "base"}
         if ppath:
-            pentry = dict(entry, type="pack", name=pname, size=psize, db_size=psize)
+            pentry = dict(entry, type="pack", format=2, name=pname, size=psize, db_size=psize)
             fname = compress(a, ppath, pname, pentry)
             if pentry["size"] >= 2 * 1024 ** 3:
                 print("  אזהרה: החבילה גדולה מ-2GB ולא תעלה לשחרור ב-GitHub.")
