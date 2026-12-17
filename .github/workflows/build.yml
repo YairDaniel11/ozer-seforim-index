@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           pip install --quiet zstandard
-          python3 -I "$GITHUB_WORKSPACE/build_index.py" seforim.db -o out --split-top --split-base --zstd \
+          python3 -I "$GITHUB_WORKSPACE/build_index.py" seforim.db -o out --split-top --split-base --packs --zstd \
             --url-base "https://github.com/${{ github.repository }}/releases/download/${{ steps.src.outputs.out }}/"
           ls -l out
 
@@ -113,12 +113,17 @@ jobs:
           import json
           j = json.load(open("out/index.json", encoding="utf-8"))
           print("אינדקס חיפוש למאגר אוצריא (Otzaria/SeforimLibrary ${{ steps.src.outputs.tag }}).\n")
-          print("| קובץ | קטגוריה | שורות | הורדה | בטלפון |\n|---|---|---|---|---|")
+          print("| קובץ | סוג | קטגוריה | שורות | הורדה | בטלפון |\n|---|---|---|---|---|---|")
           for f in j["files"]:
-              print("| %s | %s | %s | %.1f MB | %.1f MB |" % (f["url"].rsplit("/", 1)[-1], f["title"], f.get("lines", ""),
+              print("| %s | %s | %s | %s | %.1f MB | %.1f MB |" % (f["url"].rsplit("/", 1)[-1],
+                                                                 "ספרים + אינדקס" if f.get("type") == "pack" else "אינדקס בלבד",
+                                                                 f["title"], f.get("lines", ""),
                                                              f["size"] / 1048576, f.get("db_size", f["size"]) / 1048576))
-          print("\nסה\"כ להורדה: %.2f GB, בטלפון: %.2f GB" % (sum(f["size"] for f in j["files"]) / 1073741824,
-                                                       sum(f.get("db_size", f["size"]) for f in j["files"]) / 1073741824))
+          for t, name in (("pack", "חבילות ספרים"), ("index", "אינדקס בלבד")):
+              fs = [f for f in j["files"] if f.get("type", "index") == t]
+              if fs:
+                  print("\n%s: %.2f GB להורדה, %.2f GB בטלפון" % (name, sum(f["size"] for f in fs) / 1073741824,
+                                                                sum(f.get("db_size", f["size"]) for f in fs) / 1073741824))
           PY
           cat notes.md >> $GITHUB_STEP_SUMMARY
           if [ "${{ steps.done.outputs.exists }}" = "1" ]; then

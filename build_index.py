@@ -11,6 +11,9 @@
   python3 build_index.py seforim.db -o out/                 # קובץ אחד לכל המאגר
   python3 build_index.py seforim.db -o out/ --split-top     # קובץ לכל קטגוריה עליונה (תנ"ך, משנה...)
   python3 build_index.py seforim.db -o out/ --category תנך  # רק קטגוריה אחת (כולל תתי-קטגוריות)
+  --split-base   # קובץ נפרד לספרי היסוד (isBaseBook) בכל קטגוריה
+  --packs        # גם חבילות ספרים (טקסט + אינדקס) למי שאין לו את כל המאגר
+  --zstd         # דחיסה להורדה (האפליקציה פותחת תוך כדי ההורדה)
   --url-base https://github.com/OWNER/REPO/releases/download/TAG/   # לכתובות ב-index.json
 
 דרישות: Python 3.8+. למאגרים דחוסים (אוצריא סכמה 6+, line_content + zstd_dict): pip install zstandard
@@ -202,6 +205,92 @@ def build(src, book_ids, out_path, max_id, title):
     return n
 
 
+# ---------- חבילת ספרים: טקסט + אינדקס בקובץ אחד ----------
+
+# טבלאות שנכנסות לחבילה, ואיך בוחרים שורות. כל השאר (link וכו') לא נכנס.
+PACK_TABLES = [
+    ("category", None),
+    ("zstd_dict", None),
+    ("book", "id IN (SELECT id FROM ids)"),
+    ("book_acronym", "bookId IN (SELECT id FROM ids)"),
+    ("line", "bookId IN (SELECT id FROM ids)"),
+    ("line_content", "id IN (SELECT id FROM main.line)"),
+    ("tocEntry", "bookId IN (SELECT id FROM ids)"),
+    ("tocText", "id IN (SELECT textId FROM main.tocEntry)"),
+]
+PACK_INDEXES = [("line", "bookId, lineIndex"), ("tocEntry", "bookId"), ("book_acronym", "bookId")]
+
+
+def _cols(db, schema, table):
+    return [(r[1], (r[2] or "").upper(), r[5]) for r in db.execute("PRAGMA %s.table_info(%s)" % (schema, table))]
+
+
+def add_content(src_path, pack_path, book_ids):
+    """מוסיף לקובץ האינדקס את הטקסט של הספרים (אותה סכמה כמו seforim.db, רק השורות שלהם)."""
+    db = sqlite3.connect("file:%s" % os.path.abspath(pack_path), uri=True)
+    db.execute("ATTACH DATABASE ? AS s", ("file:%s?mode=ro" % os.path.abspath(src_path),))
+    db.execute("PRAGMA journal_mode=DELETE")
+    db.execute("CREATE TEMP TABLE ids(id INTEGER PRIMARY KEY)")
+    db.executemany("INSERT INTO ids VALUES(?)", [(b,) for b in book_ids])
+    have = {r[0] for r in db.execute("SELECT name FROM s.sqlite_master WHERE type='table'")}
+    for table, where in PACK_TABLES:
+        if table not in have:
+            continue
+        cols = _cols(db, "s", table)
+        pk = [c for c in cols if c[2]]
+        defs = []
+        for name, typ, ispk in cols:
+            d = '"%s" %s' % (name, typ if re.match(r"^[A-Z ]*$", typ) else "")
+            if ispk and len(pk) == 1:
+                d += " PRIMARY KEY"
+            defs.append(d.strip())
+        if len(pk) > 1:
+            defs.append("PRIMARY KEY(%s)" % ", ".join('"%s"' % c[0] for c in sorted(pk, key=lambda c: c[2])))
+        # טבלה פשוטה (בלי STRICT/WITHOUT ROWID): נפתחת גם ב-SQLite של אנדרואיד 4.4
+        db.execute('CREATE TABLE "%s"(%s)' % (table, ", ".join(defs)))
+        names = ", ".join('"%s"' % c[0] for c in cols)
+        db.execute('INSERT INTO main."%s"(%s) SELECT %s FROM s."%s"%s' % (table, names, names, table,
+                                                                           (" WHERE " + where) if where else ""))
+        db.commit()
+    for table, cols in PACK_INDEXES:
+        if table in have:
+            want = [c.strip() for c in cols.split(",")]
+            if all(c in [x[0] for x in _cols(db, "main", table)] for c in want):
+                db.execute('CREATE INDEX "idx_%s_pack" ON "%s"(%s)' % (table, table, cols))
+    db.execute("INSERT OR REPLACE INTO meta VALUES('kind', 'pack')")
+    db.commit()
+    db.execute("DETACH DATABASE s")
+    db.execute("VACUUM")
+    db.close()
+
+
+def compress(a, path, fname_db, entry):
+    """דוחס ל-.zst/.gz אם ביקשו. מחזיר את שם הקובץ להורדה."""
+    size = os.path.getsize(path)
+    if a.zstd:
+        import zstandard
+        fname = fname_db + ".zst"
+        params = zstandard.ZstdCompressionParameters.from_level(19, threads=-1)  # חלון 8MB: מתאים לטלפון ישן
+        with open(path, "rb") as fi, open(os.path.join(a.out, fname), "wb") as fo:
+            zstandard.ZstdCompressor(compression_params=params).copy_stream(fi, fo, size=size)
+        os.remove(path)
+        entry["size"] = os.path.getsize(os.path.join(a.out, fname))
+        entry["zst"] = True
+    elif a.gzip:
+        import gzip, shutil
+        fname = fname_db + ".gz"
+        with open(path, "rb") as fi, gzip.open(os.path.join(a.out, fname), "wb", compresslevel=6) as fo:
+            shutil.copyfileobj(fi, fo, 1 << 20)
+        os.remove(path)
+        entry["size"] = os.path.getsize(os.path.join(a.out, fname))
+        entry["gz"] = True
+    else:
+        fname = fname_db
+    if fname != fname_db:
+        print("  דחוס: %.1f MB" % (entry["size"] / 1048576.0), flush=True)
+    entry["url"] = a.url_base + fname if a.url_base else fname
+    return fname
+
 def main():
     ap = argparse.ArgumentParser(description="בניית אינדקס חיפוש לעוזר אישי מתוך seforim.db")
     ap.add_argument("db")
@@ -215,6 +304,9 @@ def main():
     ap.add_argument("--gzip", action="store_true", help="לדחוס כל קובץ ל-.db.gz להורדה (האפליקציה פותחת בזמן ההורדה)")
     ap.add_argument("--zstd", action="store_true",
                     help="לדחוס כל קובץ ל-.db.zst (רמה 19, קטן מ-gzip בכ-10%%; האפליקציה פותחת בזמן ההורדה)")
+    ap.add_argument("--packs", action="store_true",
+                    help="בנוסף לכל אינדקס: חבילת ספרים seforim-pack-*.db עם הטקסט של הספרים והאינדקס יחד,"
+                         " למי שאין לו את כל המאגר")
     ap.add_argument("--url-base", default="", help="קידומת לכתובות ב-index.json")
     a = ap.parse_args()
 
@@ -291,10 +383,24 @@ def main():
         n = build(src, ids, path, max_id, title)
         size = os.path.getsize(path)
         print("  %d שורות, %.1f MB" % (n, size / 1048576.0), flush=True)
-        if size > a.max_size and cid is not None and children.get(cid) and a.split_top:
-            # גדול מדי לקובץ אחד בשחרור: מפצלים לתתי-קטגוריות
+        splittable = cid is not None and children.get(cid) and a.split_top
+        ppath = None
+        if a.packs and not (size > a.max_size and splittable):
+            import shutil
+            pname = name.replace("seforim-index", "seforim-pack", 1)
+            ppath = os.path.join(a.out, pname)
+            shutil.copyfile(path, ppath + ".part")
+            t0 = time.time()
+            add_content(a.db, ppath + ".part", ids)
+            os.rename(ppath + ".part", ppath)
+            psize = os.path.getsize(ppath)
+            print("  חבילה %s: %.1f MB (%.0f שניות)" % (pname, psize / 1048576.0, time.time() - t0), flush=True)
+        if splittable and (size > a.max_size or (ppath and psize > a.max_size)):
+            # גדול מדי לקובץ אחד: מפצלים לתתי-קטגוריות (גם נוח יותר להוריד רק חלק)
             print("  גדול מ-%.1f GB, מפצל לתתי-קטגוריות" % (a.max_size / 1073741824.0), flush=True)
             os.remove(path)
+            if ppath:
+                os.remove(ppath)
             suf, tsuf = KIND_NAME[kind]
             if direct.get(cid):
                 work.insert(0, ("seforim-index-%s-0%s.db" % (slug(cid), suf), title, only(direct[cid], kind), None, kind))
@@ -304,33 +410,19 @@ def main():
             continue
         if size >= 2 * 1024 ** 3:
             print("  אזהרה: הקובץ גדול מ-2GB ולא יעלה לשחרור ב-GitHub.")
-        entry = {"name": name, "title": title, "size": size, "db_size": size, "max_line_id": max_id, "lines": n,
-                 "books": len(ids), "base": kind == "base"}
-        fname = name
-        if a.zstd:
-            import zstandard
-            fname = name + ".zst"
-            params = zstandard.ZstdCompressionParameters.from_level(19, threads=-1)  # חלון 8MB: מתאים לטלפון ישן
-            with open(path, "rb") as fi, open(os.path.join(a.out, fname), "wb") as fo:
-                zstandard.ZstdCompressor(compression_params=params).copy_stream(fi, fo, size=size)
-            os.remove(path)
-            entry["size"] = os.path.getsize(os.path.join(a.out, fname))
-            entry["zst"] = True
-            print("  דחוס: %.1f MB" % (entry["size"] / 1048576.0), flush=True)
-        elif a.gzip:
-            import gzip, shutil
-            fname = name + ".gz"
-            with open(path, "rb") as fi, gzip.open(os.path.join(a.out, fname), "wb", compresslevel=6) as fo:
-                shutil.copyfileobj(fi, fo, 1 << 20)
-            os.remove(path)
-            entry["size"] = os.path.getsize(os.path.join(a.out, fname))
-            entry["gz"] = True
-            print("  דחוס: %.1f MB" % (entry["size"] / 1048576.0), flush=True)
-        entry["url"] = a.url_base + fname if a.url_base else fname
+        entry = {"type": "index", "name": name, "title": title, "size": size, "db_size": size, "max_line_id": max_id,
+                 "lines": n, "books": len(ids), "base": kind == "base"}
+        if ppath:
+            pentry = dict(entry, type="pack", name=pname, size=psize, db_size=psize)
+            fname = compress(a, ppath, pname, pentry)
+            if pentry["size"] >= 2 * 1024 ** 3:
+                print("  אזהרה: החבילה גדולה מ-2GB ולא תעלה לשחרור ב-GitHub.")
+            files.append(pentry)
+        compress(a, path, name, entry)
         files.append(entry)
 
     with open(os.path.join(a.out, "index.json"), "w", encoding="utf-8") as f:
-        files.sort(key=lambda f: (not f.get("base"), f["name"]))
+        files.sort(key=lambda f: (f.get("type") != "pack", not f.get("base"), f["name"]))
         json.dump({"format": 1, "built": time.strftime("%Y-%m-%d"), "files": files}, f, ensure_ascii=False, indent=1)
     print("נכתב index.json עם %d קבצים." % len(files))
 
