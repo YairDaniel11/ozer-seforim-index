@@ -14,6 +14,7 @@
   --split-base   # קובץ נפרד לספרי היסוד (isBaseBook) בכל קטגוריה
   --packs        # גם חבילות ספרים (טקסט + אינדקס) למי שאין לו את כל המאגר
   --zstd         # דחיסה להורדה (האפליקציה פותחת תוך כדי ההורדה)
+  --exclude excluded.tsv   # ספרים שלא נכנסים (צריך עליהם אישור אחר); מה שלא נמצא נכתב ל-excluded-missing.txt
   --url-base https://github.com/OWNER/REPO/releases/download/TAG/   # לכתובות ב-index.json
 
 דרישות: Python 3.8+. למאגרים דחוסים (אוצריא סכמה 6+, line_content + zstd_dict): pip install zstandard
@@ -164,6 +165,26 @@ def under(cats, cid, target):
 def slug(n):
     # שמות קבצים באנגלית/מספרים בלבד: GitHub משנה שמות עם עברית, והאפליקציה מקבלת רק [A-Za-z0-9_.-]
     return str(n if n is not None else 0)
+
+
+def excluded(path, books, cats):
+    """מספרי הספרים שברשימה, לפי קטגוריה עליונה ושם (המספרים משתנים בין מהדורות). מחזיר גם את השורות שלא נמצאו."""
+    at = {}
+    for b, cid, title in books:
+        at.setdefault((norm(cats.get(top_of(cats, cid), (None, ""))[1]), norm(title)), []).append(b)
+    out, missing = set(), []
+    with open(path, encoding="utf-8") as f:
+        for l in f:
+            l = l.rstrip("\n")
+            if not l or l.startswith("#"):
+                continue
+            _, cat, title = l.split("\t")
+            ids = at.get((norm(cat), norm(title)))
+            if ids:
+                out.update(ids)
+            else:
+                missing.append(l)
+    return out, missing
 
 
 # ---------- כתיבת אינדקס ----------
@@ -430,6 +451,7 @@ def main():
                     help="בנוסף לכל אינדקס: חבילת ספרים seforim-pack-*.db עם הטקסט של הספרים והאינדקס יחד,"
                          " למי שאין לו את כל המאגר")
     ap.add_argument("--url-base", default="", help="קידומת לכתובות ב-index.json")
+    ap.add_argument("--exclude", help="קובץ ספרים שלא נכנסים: מספר, קטגוריה עליונה, שם (מופרדים בטאב)")
     a = ap.parse_args()
 
     src = Source(a.db)
@@ -437,6 +459,14 @@ def main():
     max_id = src.max_line_id()
     cats = src.categories()
     books = src.books()
+    if a.exclude:
+        drop, missing = excluded(a.exclude, books, cats)
+        books = [b for b in books if b[0] not in drop]
+        print("לא נכנסים: %d ספרים. ברשימה ולא במאגר: %d" % (len(drop), len(missing)))
+        with open("excluded-missing.txt", "w", encoding="utf-8") as f:
+            f.write("".join(l + "\n" for l in missing))
+        with open("excluded-ids.txt", "w", encoding="utf-8") as f:
+            f.write("".join("%d\n" % b for b in sorted(drop)))
     base = src.base_books() if a.split_base else None
     if a.split_base:
         if not base:

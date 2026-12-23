@@ -11,6 +11,10 @@ on:
         description: "לבנות מחדש גם אם כבר יש שחרור לאותו תג"
         type: boolean
         default: false
+      stage:
+        description: "לבנות לבדיקה בלבד: השחרור לא הופך ל-latest, והאפליקציה לא רואה אותו"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 2 * * 0"   # פעם בשבוע: בונה רק אם יצא מאגר חדש
 
@@ -43,7 +47,7 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "name=$NAME" >> $GITHUB_OUTPUT
           echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo "out=idx-$TAG-z" >> $GITHUB_OUTPUT
+          echo "out=idx-$TAG-z2" >> $GITHUB_OUTPUT   # z2: בלי הספרים שב-excluded.tsv
           echo "מקור: $SRC $TAG / $NAME ($((SIZE/1048576)) MB דחוס)"
 
       - name: כבר נבנה?
@@ -100,8 +104,25 @@ jobs:
           set -euo pipefail
           pip install --quiet zstandard
           python3 -I "$GITHUB_WORKSPACE/build_index.py" seforim.db -o out --split-top --split-base --packs --zstd \
+            --exclude "$GITHUB_WORKSPACE/excluded.tsv" \
             --url-base "https://github.com/${{ github.repository }}/releases/download/${{ steps.src.outputs.out }}/"
           ls -l out
+          # בודקים בקבצים עצמם שאף ספר מהרשימה לא נכנס
+          python3 - <<'PY'
+          import glob, io, sqlite3, zstandard
+          drop = {int(x) for x in open("excluded-ids.txt")}
+          names = {tuple(l.rstrip("\n").split("\t"))[2] for l in open("${{ github.workspace }}/excluded.tsv", encoding="utf-8") if l.strip() and l[0] != "#"}
+          books = 0
+          for z in sorted(glob.glob("out/seforim-pack-*.zst")):
+              with open(z, "rb") as i, open("check.db", "wb") as o:
+                  zstandard.ZstdDecompressor().copy_stream(i, o)
+              rows = list(sqlite3.connect("check.db").execute("SELECT id, title FROM book"))
+              bad = [r for r in rows if r[0] in drop or r[1] in names]
+              assert not bad, (z, bad[:5])
+              books += len(rows)
+          print("נבדקו %d ספרים בחבילות, ואף אחד מהם לא ברשימה" % books)
+          PY
+          rm -f check.db
 
       - name: שחרור
         if: steps.done.outputs.skip == '0'
@@ -126,13 +147,17 @@ jobs:
                                                                 sum(f.get("db_size", f["size"]) for f in fs) / 1073741824))
           PY
           cat notes.md >> $GITHUB_STEP_SUMMARY
+          # ספר מהרשימה שלא נמצא במאגר אולי שינה שם, ואז הוא היה נכנס: טיוטה, עד שבודקים ומעדכנים את excluded.tsv
+          NEW="--latest"
+          if [ -s excluded-missing.txt ]; then echo "::warning::ספרים מהרשימה שלא נמצאו, השחרור נשאר טיוטה:"; cat excluded-missing.txt; NEW="--draft"; fi
+          if [ "${{ github.event.inputs.stage }}" = "true" ]; then NEW="--prerelease --latest=false"; fi
           if [ "${{ steps.done.outputs.exists }}" = "1" ]; then
             gh release upload "$T" out/* --clobber
-            gh release edit "$T" --notes-file notes.md --latest
+            gh release edit "$T" --notes-file notes.md $NEW
             # קבצים שנשארו מבנייה קודמת ואינם בבנייה הזאת
             gh release view "$T" --json assets -q '.assets[].name' | while read -r a; do
               [ -e "out/$a" ] || gh release delete-asset "$T" "$a" -y
             done
           else
-            gh release create "$T" out/* --title "אינדקס - ${{ steps.src.outputs.tag }}" --notes-file notes.md --latest
+            gh release create "$T" out/* --title "אינדקס - ${{ steps.src.outputs.tag }}" --notes-file notes.md $NEW
           fi
