@@ -7,15 +7,46 @@
 
 תיקייה גדולה מתחלקת לכמה חבילות (LIMIT), לפי תת התיקיות: כך אפשר להוריד רק חלק, וכל קובץ נשאר מתחת ל-100MB.
 
-ספרים שב-held.tsv (ליד הקובץ הזה) לא נכנסים.
+ספרים שב-held.tsv (ליד הקובץ הזה) לא נכנסים. קטעים שב-cuts.tsv מוסרים מתוך הספר (במסד עצמו, לפני הבנייה).
 
 שימוש: build_packs.py ../build_index.py otzarya-unofficial-books-NN.db out/ [שם חבילה ...]   (בלי שמות: רק הרשימה)
 """
-import collections, importlib.util, os, sqlite3, sys
+import collections, importlib.util, os, re, sqlite3, sys
 
 spec = importlib.util.spec_from_file_location("build_index", sys.argv[1])
 bi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bi)
+
+
+def cut(path):
+    """cuts.tsv: ספר, הכותרת שממנה מסירים, הכותרת הראשונה שנשארת, מילים שחייבות להופיע בקטע. רץ פעם אחת על כל קובץ."""
+    db = sqlite3.connect(path)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'cuts_done'").fetchone():
+        return db.close()
+    src = bi.Source(path)
+    plain = lambda c: re.sub("<[^>]*>", "", src.text(c) or "").strip()
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuts.tsv"), encoding="utf-8") as f:
+        rows = [l.rstrip("\n").split("\t") for l in f if l.strip() and l[0] != "#"]
+    for book, start, end, must in rows:
+        (bid,), = db.execute("SELECT id FROM book WHERE title = ?", (book,)).fetchall()
+        lines = [(n, i, plain(c)) for n, i, c in db.execute(
+            "SELECT l.lineIndex, l.id, c.content FROM line l JOIN line_content c ON c.id = l.id WHERE l.bookId = ? ORDER BY 1", (bid,))]
+        heads = {r[0] for r in db.execute("SELECT lineId FROM tocEntry WHERE bookId = ?", (bid,))}
+        (a,), = [[k] for k, l in enumerate(lines) if l[2] == start and l[1] in heads and must in lines[k + 1][2]]
+        z = next(k for k in range(a + 1, len(lines)) if lines[k][2] == end and lines[k][1] in heads)
+        gone = lines[a:z]
+        ids = [(l[1],) for l in gone]
+        db.executemany("DELETE FROM tocEntry WHERE lineId = ?", ids)
+        db.executemany("DELETE FROM line_content WHERE id = ?", ids)
+        db.executemany("DELETE FROM line WHERE id = ?", ids)
+        db.executemany("UPDATE line SET lineIndex = ? WHERE id = ?", [(l[0] - len(gone), l[1]) for l in lines[z:]])
+        print("הוסר מתוך %s: %d שורות" % (book, len(gone)), file=sys.stderr)
+    db.execute("CREATE TABLE cuts_done(x)")
+    db.commit()
+    db.close()
+
+
+cut(sys.argv[2])
 src = bi.Source(sys.argv[2])
 out, want = sys.argv[3], sys.argv[4:]
 os.makedirs(out, exist_ok=True)
