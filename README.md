@@ -11,3 +11,7 @@
 - **הורדה מהאפליקציה:** עובדת רק כשהמאגר ציבורי.
 
 הכלי `build_index.py` הוא עותק של `tools/seforim-index/build_index.py` שבמאגר של העוזר. הנרמול בו חייב להיות זהה ל-`SeforimRef.norm`.
+
+## הספרים הנוספים (Otzarya-Unofficial-Books)
+
+`.github/workflows/unofficial.yml`, בהרצה ידנית, בונה חבילות ספרים גם מהמאגר [Otzarya-Unofficial-Books](https://github.com/YairDaniel11/Otzarya-Unofficial-Books), באותו פורמט, עם תוספת: `folder` ו-`place`, התיקיות של המאגר. הקבצים בשחרור `unofficial-<מהדורה>`, והרשימה בכתובת קבועה: `releases/download/unofficial/index.json`. השחרורים האלה לא נעשים latest. ספרים שב-`unofficial/held.tsv` לא נכנסים.

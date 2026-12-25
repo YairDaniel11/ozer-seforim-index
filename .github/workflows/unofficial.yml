@@ -1,0 +1,73 @@
+name: חבילות מ-Otzarya-Unofficial-Books
+
+# בהרצה ידנית בלבד. בונה מהמהדורה האחרונה של המאגר, ומפרסם שני שחרורים:
+#   unofficial-<מהדורה>  הקבצים
+#   unofficial           הרשימה (index.json), בכתובת קבועה: releases/download/unofficial/index.json
+# אף אחד מהם לא נעשה latest: העוזר והאפליקציה קוראים משם את הרשימה הראשית.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unofficial
+
+env:
+  SRC: https://github.com/YairDaniel11/Otzarya-Unofficial-Books/releases/download/db/manifest.json
+
+jobs:
+  packs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      matrix:
+        n: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: המאגר
+        run: |
+          set -euo pipefail
+          pip install --quiet zstandard
+          curl -fsSL -o m.json "$SRC"
+          jq -r '.full.parts[].url' m.json | while read -r u; do curl -fsSL "$u"; done | zstd -d --long=31 -o books.db
+          echo "$(jq -r .full.sha256 m.json)  books.db" | sha256sum -c
+      - name: בנייה
+        run: |
+          set -euo pipefail
+          B="python3 -u unofficial/build_packs.py build_index.py books.db out"
+          $B | cut -f1 | grep '^seforim-pack' > all.txt
+          awk 'NR % 8 == ${{ matrix.n }}' all.txt | xargs $B
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with: { name: 'packs-${{ matrix.n }}', path: out, retention-days: 3, compression-level: 0, if-no-files-found: error }
+
+  release:
+    needs: packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: out, pattern: packs-*, merge-multiple: true }
+      - name: רשימה ודחיסה
+        run: |
+          set -euo pipefail
+          pip install --quiet zstandard
+          V=$(curl -fsSL "$SRC" | jq .db_version); echo "V=$V" >> $GITHUB_ENV
+          python3 unofficial/make_index.py out "https://github.com/$GH_REPO/releases/download/unofficial-$V/" "$V" > notes.md
+          cat notes.md >> $GITHUB_STEP_SUMMARY; ls -l out
+      - name: שחרור
+        run: |
+          set -euo pipefail
+          T="unofficial-$V"
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --title "הספרים הנוספים, מהדורה $V" --notes-file notes.md --latest=false
+          gh release upload "$T" out/*.zst --clobber
+          gh release edit "$T" --notes-file notes.md
+          gh release view unofficial >/dev/null 2>&1 || gh release create unofficial --latest=false --title "רשימת הספרים הנוספים" \
+            --notes "הרשימה שהאפליקציה קוראת. הקבצים עצמם בשחרור unofficial-<מהדורה>."
+          gh release upload unofficial out/index.json --clobber
+          gh release view --json tagName -q .tagName   # latest: חייב להישאר idx-...
